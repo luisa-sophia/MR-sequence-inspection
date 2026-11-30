@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing import Optional, Any
+from functools import lru_cache
 from heudiconv.utils import SeqInfo
 import heudiconv.bids as _hb
 import logging
@@ -7,6 +8,9 @@ import json
 import os
 import pandas as pd
 import re
+import numpy as np
+import fnmatch
+import glob
 
 lgr = logging.getLogger("heudiconv")
 
@@ -26,25 +30,98 @@ POPULATE_INTENDED_FOR_OPTS = {
     "criterion": "Closest",
 }
 
+# sessions listed in this file (columns: id, matching_parameters) use other matching parameters
+FMAP_MATCH_PATH = os.environ.get("HEUDICONV_FMAP_MATCH_FILE", "")
+FMAP_MATCH = {}
+if FMAP_MATCH_PATH:
+    _t = pd.read_csv(FMAP_MATCH_PATH, sep="\t", dtype=str)
+    FMAP_MATCH = {i: p.split(",") for i, p in zip(_t["id"], _t["matching_parameters"])}
+
+# values that never match any fieldmap
+_NO_MATCH = {
+    "Shims": [[float("nan")] * 8],
+    "ImagingVolume": [np.full((4, 4), np.nan), (0, 0, 0)],
+}
+
+_orig_key_info = _hb.get_key_info_for_fmap_assignment
+_orig_find_fmaps = _hb.find_compatible_fmaps_for_session
+
+
+#load once
+@lru_cache(maxsize=None)
+def _bidsignore_patterns(folder):
+    """Patterns of the first .bidsignore found in folder or above."""
+    while not os.path.isfile(os.path.join(folder, ".bidsignore")):
+        if folder == os.path.dirname(folder):
+            return ()
+        folder = os.path.dirname(folder)
+    with open(os.path.join(folder, ".bidsignore")) as f:
+        lines = [line.strip() for line in f]
+    return tuple(p.strip("/") for p in lines if p and not p.startswith(("#", "!")))
+
+
+def _is_bidsignored(path):
+    path = os.path.abspath(path)
+    return any(
+        fnmatch.fnmatch(path, "*/" + pat) or fnmatch.fnmatch(path, "*/" + pat + "/*")
+        for pat in _bidsignore_patterns(os.path.dirname(path))
+    )
+
+
+def _load_shims(json_file):
+    with open(json_file) as f:
+        return json.load(f).get("ShimSetting")
+
 #some mp2rage images did not have a shim field which made the pipeline crash
 #this is a workaround to temporarily set the function that retrieves the metadata
 #to a replacement that does not raise an error but accepts a missing Shim field
-_orig_key_info = _hb.get_key_info_for_fmap_assignment
-def _tolerant_key_info(json_file, matching_parameter):
-    """Images without ShimSetting match no fieldmap instead of crashing."""
-    if matching_parameter == "Shims":
-        with open(json_file) as f:
-            has_shims = "ShimSetting" in json.load(f)
-        if not has_shims:
-            _hb.lgr.warning(
-                'Not an error: %s has no "ShimSetting", so no fieldmap will be '
-                "assigned to it. Conversion continues.",
-                json_file,
-            )
-            return [[float("nan")] * 8]  # NaN never matches anything
-    return _orig_key_info(json_file, matching_parameter)
+def _tolerant_key_info(json_file, param):
+    """Bidsignored files and files without ShimSetting match no fieldmap instead of crashing."""
+    if param in _NO_MATCH and _is_bidsignored(json_file):
+        return _NO_MATCH[param]
+    if param == "Shims" and _load_shims(json_file) is None:
+        lgr.warning('%s has no "ShimSetting", so no fieldmap is assigned to it.', json_file)
+        return _NO_MATCH["Shims"]
+    if param == "ImagingVolume" and len(glob.glob(json_file[:-5] + ".nii*")) != 1:
+        raise RuntimeError(f"Expected exactly one NIfTI next to {json_file}: remove it or add it to .bidsignore.")
+    return _orig_key_info(json_file, param)
+
+#control whether heudiconv fails:
+# - allow different fieldmap matching setting for single sessions through env
+# - dont raise error if some images have no shim setting 
+# - raise error if any bold run does not have fieldmap match
+def _find_fmaps_checked(session, matching_parameters=None, *args, **kwargs):
+    """Apply per-session overrides, warn on shim mismatch, fail if a bold run has no fieldmap."""
+    parts = os.path.normpath(session).split(os.sep)[-2:]
+    session_id = "_".join(p for p in parts if p.startswith(("sub-", "ses-")))
+    if session_id in FMAP_MATCH:
+        lgr.warning("%s: matching fieldmaps on %s (from %s).", session_id, FMAP_MATCH[session_id], FMAP_MATCH_PATH)
+        matching_parameters = FMAP_MATCH[session_id]
+    if matching_parameters is not None:
+        kwargs["matching_parameters"] = matching_parameters
+
+    compatible = _orig_find_fmaps(session, *args, **kwargs)
+    has_fmap = {os.path.abspath(j) for j, fmaps in (compatible or {}).items() if fmaps}
+    fmap_shims = [_load_shims(j) for j in glob.glob(os.path.join(session, "fmap", "*.json"))]
+
+    no_fmap = []
+    for j in sorted(glob.glob(os.path.join(session, "func", "*_bold.json"))):
+        if _is_bidsignored(j):
+            continue
+        if _load_shims(j) not in fmap_shims:
+            lgr.warning("SHIM MISMATCH: %s has %s, fieldmaps have %s.", os.path.basename(j), _load_shims(j), fmap_shims)
+        if os.path.abspath(j) not in has_fmap:
+            no_fmap.append(os.path.basename(j))
+    if no_fmap:
+        raise RuntimeError(
+            f"No compatible fieldmap for {no_fmap} in {session}. To assign one anyway, "
+            "add this session to the HEUDICONV_FMAP_MATCH_FILE file."
+        )
+    return compatible
+
 
 _hb.get_key_info_for_fmap_assignment = _tolerant_key_info
+_hb.find_compatible_fmaps_for_session = _find_fmaps_checked
 # ------------------------------------------------------------
 # Load subject-specific fMRI task map from external file
 # ------------------------------------------------------------
