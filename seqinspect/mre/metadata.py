@@ -23,13 +23,31 @@ SUMMARY_OUTPUT_COLUMNS = [
     "freqs_Hz",
     "timeStepIndices",
     "dirIndices",
+    "megBodyAxis",
+    "megAxis",
     "megVector",
     "num_files",
 ]
 
+# megIndices convention, used by both the regex branch and the az/po branch
+MEG_AXES = ["read", "phase", "slice"]
+
+# Which encoding axis the image axes (row, column, normal) correspond to, given InPlanePhaseEncodingDirection
+_IMAGE_AXES_TO_MEG = {
+    "COLUMN": ("read", "phase", "slice"),
+    "COL":    ("read", "phase", "slice"),
+    "ROW":    ("phase", "read", "slice"),
+}
+
 # Tags needed to decide whether a sequence is MRE phase data (cheap partial read).
 _MRE_CHECK_TAGS = ["SOPClassUID", "ImageType", "ImageComments", "PerFrameFunctionalGroupsSequence"]
 
+
+def _check_patient_position(ds):
+    """megVector math assumes head-first supine (HFS); raise for anything else."""
+    pos = str(ds.get("PatientPosition", "") or "").strip().upper()
+    if pos != "HFS":
+        raise ValueError(f"PatientPosition is '{pos or 'missing'}', megVector computation only supports HFS")
 
 def _is_enhanced_dicom(ds) -> bool:
     return ds.get("SOPClassUID") == "1.2.840.10008.5.1.4.1.1.4.1"
@@ -105,7 +123,7 @@ def _get_iop_and_pe_dir(ds):
 def _get_slice_plane(dcm):
     """Infer acquisition plane from the DICOM orientation vectors.
        This tells us the axis along which the brain was "sliced" during the scan.
-       E.g. if the slice plane is axial, we have a bunch of coronal 2D images."""
+       E.g. if the slice plane is axial, we have a bunch of axial images stacked along head-foot."""
     try:
         iop, _ = _get_iop_and_pe_dir(dcm)
         if iop is not None:
@@ -244,6 +262,21 @@ def extract_MRE_seq_info(folder_pattern_template, subject_list=None, ignore_hidd
 
     return df_summary, df_full
 
+def _siemens_pe_sign_enhanced(ds, frame=0):
+    """PhaseEncodingDirectionPositive (1 = positive, 0 = reversed) from enhanced Siemens DICOM.
+    Looks the private block up by creator name, so it works however the block is numbered (0x10xx, 0x11xx, ...)."""
+    #for enhanced csareader doesnt work, found on this github that private DICOM tag (0021, 111C) is PhaseEncodingDirectionPositiveSiemens
+    #https://github.com/orgs/open-dicom/discussions/12
+    #by going frame by frame through groups, I found the nested path to the tag
+    #same same 1 is positive, 0 is reversed 
+
+    #Addon: if data has been anonymized, the private block may have been renamed, so look it up
+    try:
+        fr = ds.PerFrameFunctionalGroupsSequence[frame]
+        item = fr.private_block(0x0021, "SIEMENS MR SDI 02")[0xFE].value[0]
+        return int(item.private_block(0x0021, "SIEMENS MR SDI 02")[0x1C].value)
+    except Exception:
+        return None
 
 def _get_phase_encoding_axis_and_direction(ds):
     """Get the phase encoding axis and direction for the dicom file.
@@ -271,13 +304,11 @@ def _get_phase_encoding_axis_and_direction(ds):
         if csa_header:
             sign = csareader.get_scalar(csa_header, 'PhaseEncodingDirectionPositive') # where 1 positive direction, and 0 is reversed
         else:
-            #for enhanced csareader doesnt work, found on this github that private DICOM tag (0021, 111C) is PhaseEncodingDirectionPositiveSiemens
-            #https://github.com/orgs/open-dicom/discussions/12
-            #by going frame by frame through groups, I found the nested path to the tag
-            #same same 1 is positive, 0 is reversed 
-            sign = _dicom_get(ds, (0x5200,0x9230), 0, (0x0021,0x11FE), 0, (0x0021,0x111C), cast=int, default=None)
+            sign = _siemens_pe_sign_enhanced(ds)
         
         if sign is None:
+            if sign is None:
+                print(f"[WARN] PhaseEncodingDirectionPositive not found (SOPInstanceUID {ds.get('SOPInstanceUID', '?')})")
             return "N/A"
         
         #dicom coordinate system is LPS so 
@@ -394,16 +425,18 @@ def parse_MRE_dcm_header(metadata_dict, convert_arrays_to_list=True, flatten_meg
     ret = re.search(pattern, tag, flags=re.IGNORECASE)
     extracted_info['dirIndices'] = int(ret.group('dirIndices')) if ret else -1
 
+    extracted_info['megIndices'] = -1
+    extracted_info['megAxis'] = None
     pattern = r'\({0,1}(?P<encDir>(slice|read|phase|readout))\){0,1}'
     ret = re.search(pattern, tag, flags=re.IGNORECASE)
     if ret:
         encDir = ret.group('encDir')
         if encDir != tag:
-            megOpt = ['read', 'phase', 'slice']
-            try:
-                extracted_info['megIndices'] = next(i for i, opt in enumerate(megOpt) if opt.lower() == encDir.lower())
-            except StopIteration:
-                extracted_info['megIndices'] = -1
+            enc = encDir.lower()
+            enc = "read" if enc == "readout" else enc
+            if enc in MEG_AXES:
+                extracted_info['megAxis'] = enc
+                extracted_info['megIndices'] = MEG_AXES.index(enc)
     else:
         extracted_info['megIndices'] = -1
 
@@ -413,7 +446,8 @@ def parse_MRE_dcm_header(metadata_dict, convert_arrays_to_list=True, flatten_meg
         if not _is_enhanced_dicom(metadata_dict):
             extracted_info['SliceLocation'] = metadata_dict.get('SliceLocation', None)
 
-        iop, _ = _get_iop_and_pe_dir(metadata_dict)
+        iop, pe_dir = _get_iop_and_pe_dir(metadata_dict)
+        iop = np.array(iop, dtype=float)
         iop = np.array(iop)
         extracted_info['ImageOrientationPatient'] = iop
 
@@ -425,8 +459,9 @@ def parse_MRE_dcm_header(metadata_dict, convert_arrays_to_list=True, flatten_meg
         cubeOrientation[:, 0] = iop[:3] / np.linalg.norm(iop[:3])
         cubeOrientation[:, 1] = iop[3:6] / np.linalg.norm(iop[3:6])
         cubeOrientation[:, 2] = np.cross(cubeOrientation[:, 0], cubeOrientation[:, 1])
-
-        scannerSystemMatrix = np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]])
+        
+        _check_patient_position(metadata_dict)
+        scannerSystemMatrix = np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]])  # valid for HFS only
         az = np.deg2rad(extracted_info['azimuth'])
         pol = np.deg2rad(extracted_info['polar'])
         dir_vec = np.zeros((3, 1))
@@ -434,19 +469,24 @@ def parse_MRE_dcm_header(metadata_dict, convert_arrays_to_list=True, flatten_meg
         dir_vec[1, 0] = np.sin(pol) * np.sin(az)
         dir_vec[2, 0] = np.cos(pol)
 
-        megVector = cubeOrientation.T @ scannerSystemMatrix @ dir_vec
-        extracted_info['megVector'] = megVector
-        resVector = np.eye(3) @ megVector
-        absRes = np.abs(resVector)
-        primary_idx = np.argmax(absRes)
-        extracted_info['megIndices'] = primary_idx
+        megVector = cubeOrientation.T @ scannerSystemMatrix @ dir_vec   # in image axes (row, col, normal)
+        primary_idx = int(np.argmax(np.abs(megVector)))
         extracted_info['conjMeg'] = False
-        if resVector[primary_idx] < 0:
-            extracted_info['megVector'] = -extracted_info['megVector']
+        if megVector[primary_idx, 0] < 0:
+            megVector = -megVector
             extracted_info['conjMeg'] = True
-        if flatten_meg_vector:
-            extracted_info['megVector'] = extracted_info['megVector'].flatten().tolist()
-        extracted_info['megIndices'] = int(extracted_info['megIndices'])
+        extracted_info['megVector'] = megVector.flatten().tolist() if flatten_meg_vector else megVector
+
+        # primary_idx refers to (row, col, normal); translate to read/phase/slice via the PE direction
+        axis_names = _IMAGE_AXES_TO_MEG.get(str(pe_dir).upper())
+        meg_axis = axis_names[primary_idx] if axis_names else None
+        extracted_info['megAxis'] = meg_axis
+        extracted_info['megIndices'] = MEG_AXES.index(meg_axis) if meg_axis else -1
+
+        # body axis of the dominant encoding direction (DICOM LPS: x = R/L, y = A/P, z = I/S)   
+        lps_axis = int(np.argmax(np.abs(cubeOrientation[:, primary_idx])))                      
+        extracted_info['megBodyAxis'] = ["RL", "AP", "IS"][lps_axis]               
+
     else:
         extracted_info['conjMeg'] = False
         extracted_info['azimuth'] = None

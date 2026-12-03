@@ -12,6 +12,9 @@ configs/*
 # outputs contain session ids
 output/
 
+#local funcs etc
+local/
+
 # apptainer images, data
 *.sif
 *.tsv
