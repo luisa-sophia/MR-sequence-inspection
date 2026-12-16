@@ -173,6 +173,21 @@ def _mapping_text(groups: dict) -> str:
     )
 
 
+def _replace_dicom_root(cfg: Config, new_root: str):
+    """Swap the config's dicom_root for new_root, also at the start of dcm_pattern / bids_dcm_pattern."""
+    old_root = cfg.path(cfg.dicom_root)
+    new_root = os.path.normpath(new_root)
+    for attr in ("dcm_pattern", "bids_dcm_pattern"):
+        value = getattr(cfg, attr)
+        if not value:
+            continue
+        pattern = cfg.path(value)
+        if pattern != old_root and not pattern.startswith(old_root + os.sep):
+            raise SystemExit(f"ERROR: {attr} '{pattern}' does not start with dicom_root '{old_root}', can't apply --root.")
+        setattr(cfg, attr, new_root + pattern[len(old_root):])
+    cfg.dicom_root = new_root
+
+
 def _confirm(question: str) -> bool:
     return input(f"{question} [ENTER = yes, 1 = quit]: ").strip() != "1"
 
@@ -184,8 +199,8 @@ def main(argv=None):
     group.add_argument("--subjects", nargs="+",
                        help="ids: sub-01 / 01, with sessions sub-01_ses-B (or the short_id_regex format)")
     group.add_argument("--all", action="store_true", help="all sessions found below dicom_root")
-    parser.add_argument("--root", help="overrides root from the config")
-    parser.add_argument("--outdir", help="overrides bids_dir from the config")
+    parser.add_argument("--root", help="absolute path, overrides dicom_root from the config (dcm_pattern / bids_dcm_pattern follow it)")
+    parser.add_argument("--outdir", help="absolute path, overrides bids_dir from the config")
     parser.add_argument("--heuristic", help="overrides bids_heuristic from the config")
     parser.add_argument("--no-overwrite", action="store_true", help="don't pass --overwrite to heudiconv. It will fail on subjects that have already been processed.")
     parser.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation (e.g. in batch jobs)")
@@ -195,7 +210,14 @@ def main(argv=None):
     print("Conversion script to create a BIDS conform nifti dataset from DICOMS (via heudiconv).")
     print("=" * 85 + "\n")
 
-    cfg = load_config(args.config, **({"root": args.root} if args.root else {}))
+    for name in ("root", "outdir"):
+        value = getattr(args, name)
+        if value and not os.path.isabs(os.path.expanduser(value)):
+            parser.error(f"--{name} must be an absolute path, got '{value}'.")
+
+    cfg = load_config(args.config)
+    if args.root:
+        _replace_dicom_root(cfg, os.path.expanduser(args.root))
     if cfg.container and not find_apptainer():
         print(f"ERROR: {APPTAINER_MISSING}")
         sys.exit(1)
