@@ -29,6 +29,9 @@ SUMMARY_OUTPUT_COLUMNS = [
     "num_files",
 ]
 
+# always written as a list, even with a single value (collapse_unique_columns leaves them alone)
+ALWAYS_LIST_COLUMNS = ["freqs_Hz", "timeStepIndices", "dirIndices", "megBodyAxis", "megAxis"]
+
 # megIndices convention, used by both the regex branch and the az/po branch
 MEG_AXES = ["read", "phase", "slice"]
 
@@ -398,6 +401,8 @@ def collapse_unique_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Flatten list-like columns that only contain one unique value per row."""
     df = df.copy()
     for col in df.columns:
+        if col in ALWAYS_LIST_COLUMNS:
+            continue
         if df[col].apply(lambda x: isinstance(x, (list, tuple, np.ndarray))).all():
             lengths = df[col].apply(len)
             if (lengths == 1).all():
